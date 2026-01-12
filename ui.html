@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Screenshot Localizer</title>
+  <style>
+    body { font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; margin:0 }
+    .wrap { padding:14px }
+    .top { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px }
+    h1 { font-size:14px; margin:0 }
+    .author { font-size:12px; text-decoration:none; color:#18a0fb }
+    .author:hover { text-decoration:underline }
+    .tutorial { font-size:12px; background:#f7f9fb; border:1px solid #e6eef6; border-radius:8px; padding:10px; margin:6px 0 10px 0; color:#233 }
+    .tutorial ol { margin:6px 0 0 18px; padding:0 }
+    .row { display:flex; gap:8px; align-items:center; margin:8px 0 }
+    .col { display:flex; flex-direction:column; gap:6px }
+    .langs { height:240px; overflow:auto; border:1px solid #ddd; border-radius:8px; padding:8px }
+    .lang { display:flex; align-items:center; gap:8px; padding:4px 2px }
+    .muted { color:#666; font-size:12px }
+    input[type="text"], input[type="password"] { width:100%; padding:8px; border:1px solid #ccc; border-radius:8px; box-sizing:border-box }
+    select { width:100%; padding:8px; border:1px solid #ccc; border-radius:8px; box-sizing:border-box; background:white }
+    button { padding:8px 10px; border:0; background:#18a0fb; color:#fff; border-radius:8px; cursor:pointer }
+    button.secondary { background:#e6e6e6; color:#111 }
+    .footer { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap }
+    .bar { height:1px; background:#eee; margin:10px 0 }
+    label.small { font-size:12px; color:#333 }
+    .log { font:12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color:#333; background:#fafafa; border:1px solid #eee; border-radius:6px; padding:8px; height:160px; overflow:auto; white-space:pre-wrap }
+    .progress { height:6px; background:#eee; border-radius:4px; overflow:hidden }
+    .progress > div { height:100%; width:0%; background:#18a0fb }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <h1>App Store Screenshot Localizer</h1>
+      <a class="author" href="https://www.denyskotelnykov.com/" target="_blank" rel="noopener noreferrer">author 01lab</a>
+    </div>
+
+    <div class="tutorial">
+      <strong>Quick tutorial</strong>
+      <ol>
+        <li>Select your original screenshot frames or instances (not a wrapper group).</li>
+        <li>Pick languages below and click <em>Generate languages</em>. New language groups appear under your selection.</li>
+        <li>Enter your OpenAI API key and choose a model.</li>
+        <li>Select the generated language groups to translate and click <em>Translate selected groups</em>.</li>
+        <li>To export: select language groups to export or leave selection empty to export all groups on the page.</li>
+        <li>Click <em>Export to ZIP</em>. You will get folders like <code>en-US/01.png</code>, <code>de-DE/01.png</code>, etc.</li>
+        <li>Note: if you rename a group, keep the code in brackets, e.g. <code>German [de]</code>.</li>
+      </ol>
+    </div>
+
+    <div class="col">
+      <label class="small">OpenAI API Key</label>
+      <input id="apiKey" type="password" placeholder="sk-..." autocomplete="off" />
+    </div>
+
+    <div class="grid" style="display:grid; grid-template-columns:1fr; gap:8px; margin-top:8px;">
+      <div class="col">
+        <label class="small">Model</label>
+        <select id="model">
+          <option value="gpt-4o-mini" selected>gpt-4o-mini</option>
+          <option value="gpt-4o">gpt-4o</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="bar"></div>
+
+    <div class="col">
+      <label class="small">Languages</label>
+      <div class="row">
+        <button id="selectAll" class="secondary">Select all</button>
+        <button id="clearAll" class="secondary">Clear</button>
+      </div>
+      <div id="langs" class="langs"></div>
+    </div>
+
+    <div class="footer">
+      <button id="generate">Generate languages</button>
+      <button id="translate">Translate selected groups</button>
+      <button id="exportZip" class="secondary">Export to ZIP</button>
+    </div>
+
+    <div class="bar"></div>
+
+    <div class="col">
+      <label class="small">Progress</label>
+      <div class="progress"><div id="pb"></div></div>
+    </div>
+
+    <div id="log" class="log"></div>
+  </div>
+
+  <script>
+    var LANGUAGES = [];
+    var filesForZip = []; // { path, bytes }
+    var crcTable = null;
+
+    function qs(s){ return document.querySelector(s); }
+    var elLangs = qs("#langs"), elApiKey = qs("#apiKey"),
+        elModel = qs("#model"),
+        elSelectAll = qs("#selectAll"), elClearAll = qs("#clearAll"),
+        elGenerate = qs("#generate"), elTranslate = qs("#translate"),
+        elExportZip = qs("#exportZip"), elLog = qs("#log"), elPB = qs("#pb");
+
+    function log(s){ elLog.textContent += s + "\n"; elLog.scrollTop = elLog.scrollHeight; }
+    function setProgress(pct){ pct = Math.max(0, Math.min(100, pct|0)); elPB.style.width = pct + "%"; }
+
+    window.onmessage = function (event) {
+      var data = event && event.data ? event.data : null;
+      var msg = data && data.pluginMessage ? data.pluginMessage : null;
+      if (!msg) return;
+
+      if (msg.type === "bootstrap") {
+        LANGUAGES = (msg.payload && msg.payload.LANGUAGES) ? msg.payload.LANGUAGES : [];
+        renderLangs(LANGUAGES);
+      }
+
+      if (msg.type === "rpc:translate") {
+        var id = msg.id, payload = msg.payload || {};
+        translateRPC(id, payload).catch(function(err){
+          parent.postMessage({ pluginMessage: { type: "rpc:reject", id: id, error: String(err) } }, "*");
+        });
+      }
+
+      // ZIP export protocol
+      if (msg.type === "zip:begin") {
+        filesForZip = []; log("Collecting PNGs…"); setProgress(0);
+      }
+      if (msg.type === "zip:add") {
+        var p = msg.payload || {};
+        filesForZip.push({ path: p.path, bytes: new Uint8Array(p.bytes) });
+        if (filesForZip.length % 10 === 0) log("Added files: " + filesForZip.length);
+      }
+      if (msg.type === "zip:progress") {
+        var c = (msg.payload && msg.payload.count) || 0;
+        if (c % 10 === 0) log("Exported nodes: " + c);
+      }
+      if (msg.type === "zip:finalize") {
+        var name = (msg.payload && msg.payload.zipName) || "screenshots.zip";
+        var total = filesForZip.length;
+        log("Building ZIP… files: " + total);
+        buildZip(filesForZip, function(done, tot){
+          var pct = tot ? Math.round(done * 100 / tot) : 0;
+          setProgress(pct);
+          if (done % 25 === 0) log("Packing: " + done + " / " + tot + " (" + pct + "%)");
+        }).then(function(blob){
+          triggerDownload(blob, name);
+          log("ZIP ready: " + name + " (" + total + " files)");
+          setProgress(100);
+          filesForZip = [];
+          setTimeout(function(){ setProgress(0); }, 800);
+        }).catch(function(e){ log("ZIP error: " + e); });
+      }
+
+      if (msg.type === "translate:progress") {
+        var p2 = msg.payload || {};
+        var pct2 = p2.total ? Math.round((p2.done||0)*100/p2.total) : 0;
+        setProgress(pct2);
+        if ((p2.done||0) % 10 === 0) log("Translate: " + (p2.done||0) + " / " + (p2.total||0) + " (" + pct2 + "%)");
+        if (p2.done === p2.total) setTimeout(function(){ setProgress(0); }, 800);
+      }
+    };
+
+    function renderLangs(list) {
+      elLangs.innerHTML = "";
+      for (var i = 0; i < list.length; i++) {
+        var l = list[i];
+        var div = document.createElement("div"); div.className = "lang";
+        var cb = document.createElement("input"); cb.type = "checkbox"; cb.value = l.code; cb.id = "lang_"+l.code.replace(/[^a-zA-Z0-9_-]/g,"_");
+        var label = document.createElement("label"); label.setAttribute("for", cb.id); label.textContent = l.name + " [" + l.code + "]";
+        div.appendChild(cb); div.appendChild(label); elLangs.appendChild(div);
+      }
+    }
+
+    function getCheckedCodes() {
+      var codes = [], boxes = elLangs.querySelectorAll("input[type=checkbox]");
+      for (var i=0;i<boxes.length;i++) if (boxes[i].checked) codes.push(boxes[i].value);
+      return codes;
+    }
+
+    elSelectAll.onclick = function(){ var boxes = elLangs.querySelectorAll("input[type=checkbox]"); for (var i=0;i<boxes.length;i++) boxes[i].checked = true; };
+    elClearAll.onclick  = function(){ var boxes = elLangs.querySelectorAll("input[type=checkbox]"); for (var i=0;i<boxes.length;i++) boxes[i].checked = false; };
+
+    elGenerate.onclick  = function(){
+      var codes = getCheckedCodes();
+      parent.postMessage({ pluginMessage: { type: "cmd:generate", payload: { codes: codes } } }, "*");
+    };
+
+    elTranslate.onclick = function(){
+      if (!(elApiKey.value||"").trim()) { alert("Enter OpenAI API Key"); return; }
+      log("Translate started…");
+      parent.postMessage({ pluginMessage: { type: "cmd:translate", payload: { delayMs: 500 } } }, "*");
+    };
+
+    elExportZip.onclick = function(){
+      log("Export to ZIP started…");
+      parent.postMessage({ pluginMessage: { type: "cmd:export" } }, "*");
+    };
+
+    // ----- Translate RPC -----
+    function translateRPC(id, payload) {
+      var text = payload && payload.text ? payload.text : "";
+      var target = payload && payload.target ? payload.target : "";
+      var model = (elModel.value || "gpt-4o-mini").trim();
+      var apiKey = (elApiKey.value || "").trim();
+
+      return translateTextWithOpenAI({ apiKey: apiKey, model: model, text: text, targetLocale: target })
+        .then(function(result){
+          parent.postMessage({ pluginMessage: { type: "rpc:resolve", id: id, result: result } }, "*");
+        });
+    }
+
+    function translateTextWithOpenAI(opts) {
+      var apiKey = opts.apiKey, model = opts.model, text = opts.text, targetLocale = opts.targetLocale;
+      var system = [
+        "You are a professional app-store marketing translator.",
+        "Translate UI copy for mobile app screenshots.",
+        "Preserve line breaks and overall length.",
+        "No quotes around the result.",
+        "Do not translate inside {} [] <> () or :emoji_like:.",
+        "Honor the exact target locale."
+      ].join(" ");
+      var user = JSON.stringify({ text: text, targetLocale: targetLocale, constraints: { preserveLineBreaks: true, noQuotesAroundResult: true, keepPlaceholders: ["{.*?}","\\[.*?\\]","<.*?>","\\(.*?\\)",":[a-z_]+:"], shortenIfTooLong: true } });
+
+      var body = { model: model, temperature: 0.2, messages: [ { role:"system", content:system }, { role:"user", content:user } ] };
+
+      var attempt=0, backoff=400;
+      function once(){
+        attempt++;
+        return fetch("https://api.openai.com/v1/chat/completions", {
+          method:"POST", headers:{ "Content-Type":"application/json","Authorization":"Bearer "+apiKey }, body: JSON.stringify(body)
+        }).then(function(res){
+          if (res.ok) return res.json().then(function(d){
+            var out = (d && d.choices && d.choices[0] && d.choices[0].message && typeof d.choices[0].message.content==="string")
+              ? d.choices[0].message.content.trim() : "";
+            return out || text;
+          });
+          if (attempt>=3 || res.status===401 || res.status===403) return res.text().then(function(t){ throw new Error("OpenAI error "+res.status+": "+t); });
+          return new Promise(function(r){ setTimeout(r, backoff); }).then(function(){ backoff*=2; return once(); });
+        });
+      }
+      return once();
+    }
+
+    // ----- ZIP (STORE) with progress -----
+    function triggerDownload(blob, name){
+      var a = document.createElement("a"); a.download = name; a.href = URL.createObjectURL(blob);
+      document.body.appendChild(a); a.click(); setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    }
+    function utf8Bytes(str){ var enc = new TextEncoder(); return enc.encode(str); }
+    function makeCRCTable(){
+      var c; var table = new Uint32Array(256);
+      for (var n=0;n<256;n++){ c=n; for(var k=0;k<8;k++){ c = ((c&1) ? (0xEDB88320 ^ (c>>>1)) : (c>>>1)); } table[n]=c>>>0; }
+      return table;
+    }
+    function crc32(bytes){
+      if (!crcTable) crcTable = makeCRCTable();
+      var c = 0 ^ (-1);
+      for (var i=0;i<bytes.length;i++) c = (c>>>8) ^ crcTable[(c ^ bytes[i]) & 0xFF];
+      return (c ^ (-1)) >>> 0;
+    }
+    function dosDateTime(d){
+      var dt = d || new Date();
+      var time = ((dt.getHours() & 0x1F) << 11) | ((dt.getMinutes() & 0x3F) << 5) | ((Math.floor(dt.getSeconds()/2)) & 0x1F);
+      var date = (((dt.getFullYear()-1980) & 0x7F) << 9) | (((dt.getMonth()+1) & 0x0F) << 5) | ((dt.getDate()) & 0x1F);
+      return { time: time, date: date };
+    }
+    function sleepTick(){ return new Promise(function(r){ setTimeout(r, 0); }); }
+
+    async function buildZip(files, onStep){
+      var chunks = [];
+      var central = [];
+      var offset = 0;
+      var dt = dosDateTime(new Date());
+      var stepCounter = 0;
+
+      for (var i=0;i<files.length;i++){
+        var nameBytes = utf8Bytes(files[i].path);
+        var data = files[i].bytes;
+        var crc = crc32(data);
+        var compSize = data.byteLength;
+        var uncompSize = data.byteLength;
+
+        var lf = new DataView(new ArrayBuffer(30));
+        var arrLF = new Uint8Array(lf.buffer);
+        lf.setUint32(0, 0x04034b50, true);
+        lf.setUint16(4, 20, true);
+        lf.setUint16(6, 0, true);
+        lf.setUint16(8, 0, true);
+        lf.setUint16(10, dt.time, true);
+        lf.setUint16(12, dt.date, true);
+        lf.setUint32(14, crc, true);
+        lf.setUint32(18, compSize, true);
+        lf.setUint32(22, uncompSize, true);
+        lf.setUint16(26, nameBytes.length, true);
+        lf.setUint16(28, 0, true);
+
+        chunks.push(arrLF); chunks.push(nameBytes); chunks.push(data);
+        var localHeaderOffset = offset;
+        offset += arrLF.length + nameBytes.length + data.length;
+
+        var cd = new DataView(new ArrayBuffer(46));
+        var arrCD = new Uint8Array(cd.buffer);
+        cd.setUint32(0, 0x02014b50, true);
+        cd.setUint16(4, 20, true);
+        cd.setUint16(6, 20, true);
+        cd.setUint16(8, 0, true);
+        cd.setUint16(10, 0, true);
+        cd.setUint16(12, dt.time, true);
+        cd.setUint16(14, dt.date, true);
+        cd.setUint32(16, crc, true);
+        cd.setUint32(20, compSize, true);
+        cd.setUint32(24, uncompSize, true);
+        cd.setUint16(28, nameBytes.length, true);
+        cd.setUint16(30, 0, true);
+        cd.setUint16(32, 0, true);
+        cd.setUint16(34, 0, true);
+        cd.setUint16(36, 0, true);
+        cd.setUint32(38, 0, true);
+        cd.setUint32(42, localHeaderOffset, true);
+
+        central.push(arrCD); central.push(nameBytes);
+
+        stepCounter++;
+        if (onStep) onStep(stepCounter, files.length);
+        if (stepCounter % 25 === 0) await sleepTick();
+      }
+
+      var centralSize = 0;
+      for (var j=0;j<central.length;j++) centralSize += central[j].length;
+
+      var eocd = new DataView(new ArrayBuffer(22));
+      var arrEO = new Uint8Array(eocd.buffer);
+      eocd.setUint32(0, 0x06054b50, true);
+      eocd.setUint16(4, 0, true);
+      eocd.setUint16(6, 0, true);
+      eocd.setUint16(8, files.length, true);
+      eocd.setUint16(10, files.length, true);
+      eocd.setUint32(12, centralSize, true);
+      eocd.setUint32(16, offset, true);
+      eocd.setUint16(20, 0, true);
+
+      var totalLen = offset + centralSize + arrEO.length;
+      var out = new Uint8Array(totalLen);
+      var pos = 0;
+      for (var c1=0;c1<chunks.length;c1++){ out.set(chunks[c1], pos); pos += chunks[c1].length; if (c1%50===0) await sleepTick(); }
+      for (var c2=0;c2<central.length;c2++){ out.set(central[c2], pos); pos += central[c2].length; if (c2%50===0) await sleepTick(); }
+      out.set(arrEO, pos);
+
+      return new Blob([out], { type: "application/zip" });
+    }
+  </script>
+</body>
+</html>

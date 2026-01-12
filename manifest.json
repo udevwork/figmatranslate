@@ -1,0 +1,10 @@
+{
+  "id": "1541824909240851887",
+  "name": "App Store Screenshot Localizer",
+  "api": "1.0.0",
+  "editorType": ["figma"],
+  "main": "code.js",
+  "ui": "ui.html",
+  "networkAccess": { "allowedDomains": ["https://api.openai.com"] },
+  "documentAccess": "dynamic-page"
+}
